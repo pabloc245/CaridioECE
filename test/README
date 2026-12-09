@@ -9,16 +9,20 @@ keys = ["RunAtLoad", "StartInterval", "StartCalendarInterval",
         "KeepAlive", "Sockets", "LaunchEvents"]
 groups = collections.defaultdict(list)
 for d in dirs:
-    for f in glob.glob(os.path.expanduser(d) + "/*.plist"):
+    d = os.path.expanduser(d)
+    is_daemon = "LaunchDaemons" in d
+    for f in glob.glob(d + "/*.plist"):
         try:
             p = plistlib.load(open(f, "rb"))
         except Exception:
             continue
-        found = [k for k in keys if p.get(k)]
-        for k in found or ["(à la demande)"]:
-            groups[k].append(p.get("Label", os.path.basename(f)))
+        user = p.get("UserName") or ("root" if is_daemon else "session")
+        kind = "daemon" if is_daemon else "agent"
+        entry = (p.get("Label", os.path.basename(f)), kind, user, f)
+        for k in [k for k in keys if p.get(k)] or ["(à la demande)"]:
+            groups[k].append(entry)
 for k, v in sorted(groups.items()):
     print(f"\n== {k} ({len(v)})")
-    for l in sorted(v):
-        print("  ", l)
+    for label, kind, user, path in sorted(v):
+        print(f"  {label}\n      {kind} | {user} | {path}")
 EOF
