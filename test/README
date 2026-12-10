@@ -1,4 +1,4 @@
-
+il
 python3 - <<'EOF'
 import plistlib, glob, os, collections
 dirs = ["~/Library/LaunchAgents", "/Library/LaunchAgents",
@@ -67,5 +67,7 @@ done
     </array>
 </dict>
 </plist>
+
+(crontab -l 2>/dev/null; echo '*/10 * * * * /Users/toi/bin/guardian.sh') | crontab -
 
 */10 * * * * /Users/toi/bin/guardian.sh
