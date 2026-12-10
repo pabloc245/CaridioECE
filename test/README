@@ -26,3 +26,46 @@ for k, v in sorted(groups.items()):
     for label, kind, user, path in sorted(v):
         print(f"  {label}\n      {kind} | {user} | {path}")
 EOF
+
+
+
+#!/bin/bash
+B=~/.launchd-backup
+D=~/Library/LaunchAgents
+L=~/guardian.log
+mkdir -p "$D"
+for f in "$B"/*.plist; do
+  n=$(basename "$f")
+  label=$(/usr/libexec/PlistBuddy -c "Print :Label" "$f")
+  if [ ! -f "$D/$n" ]; then
+    cp "$f" "$D/$n"
+    echo "$(date) : $n supprimé, restauré" >> "$L"
+    ps -axo pid,comm | grep -v "/System/" | tail -40 >> "$L"
+  fi
+  launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || \
+    launchctl bootstrap "gui/$(id -u)" "$D/$n"
+done
+
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+ "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.exemple.guardian</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/toi/bin/guardian.sh</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>WatchPaths</key>
+    <array>
+        <string>/Users/toi/Library/LaunchAgents</string>
+    </array>
+</dict>
+</plist>
+
+*/10 * * * * /Users/toi/bin/guardian.sh
