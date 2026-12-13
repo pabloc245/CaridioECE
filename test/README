@@ -73,7 +73,7 @@ done
 */10 * * * * /Users/toi/bin/guardian.sh
 
 
-'''
+```python
 """Reproduction simplifiée de la logique MSDStoreHoursManager de demod.
 
 Ce n'est pas un client du vrai demod : aucune communication XPC/Hub ici.
@@ -330,4 +330,4 @@ def demo() -> None:
 
 if __name__ == "__main__":
     demo()
-'''
+```
