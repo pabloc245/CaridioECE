@@ -71,3 +71,263 @@ done
 (crontab -l 2>/dev/null; echo '*/10 * * * * /Users/toi/bin/guardian.sh') | crontab -
 
 */10 * * * * /Users/toi/bin/guardian.sh
+
+
+'''
+"""Reproduction simplifiée de la logique MSDStoreHoursManager de demod.
+
+Ce n'est pas un client du vrai demod : aucune communication XPC/Hub ici.
+On reproduit seulement :
+  - le parsing des StoreHours Hub : [[closed, revert, open], ...]
+  - l'expiration à endOfDay(lastSettingsUpdated) + 7 jours
+  - le fallback aux horaires codés en dur (revert 08:00, ouverture 08:30,
+    fermeture 23:00)
+  - la sélection de la prochaine date de revert
+  - l'absence de timer si la date retenue est distantFuture
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta, timezone
+from dataclasses import dataclass
+
+DISTANT_FUTURE = datetime(9999, 12, 31, 23, 59, 59)
+DISTANT_PAST = datetime.min
+
+
+def parse_date(value: str) -> datetime:
+    """Équivalent simplifié de -[NSDate dateFromString:] utilisé par demod."""
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def end_of_day(dt: datetime) -> datetime:
+    return datetime.combine(dt.date(), time.max)
+
+
+@dataclass
+class StoreHourRecord:
+    closed: datetime
+    revert: datetime
+    open: datetime
+
+
+class StoreHoursManager:
+    def __init__(self) -> None:
+        self.records: list[StoreHourRecord] | None = None
+        self.use_default = True
+        self.expiration_date: datetime | None = None
+
+        self.is_open_now = False
+        self.next_open: datetime | None = None
+        self.next_closed: datetime | None = None
+        self.next_revert: datetime | None = None
+        self.last_closed: datetime | None = None
+
+        # demod peuple les valeurs par défaut dès l'init du manager.
+        self.populate_default(datetime.now())
+
+    # ------------------------------------------------------------- parsing
+    @staticmethod
+    def parse_raw_store_hours(raw) -> list[StoreHourRecord] | None:
+        if not isinstance(raw, list) or len(raw) == 0:
+            return None
+
+        records: list[StoreHourRecord] = []
+        for item in raw:
+            if not isinstance(item, (list, tuple)) or len(item) != 3:
+                return None
+            try:
+                closed = parse_date(item[0])
+                revert = parse_date(item[1])
+                open_ = parse_date(item[2])
+            except Exception:
+                return None
+            records.append(StoreHourRecord(closed, revert, open_))
+
+        # Sentinelle ajoutée par demod à la fin de la liste Hub.
+        records.append(StoreHourRecord(DISTANT_FUTURE, DISTANT_FUTURE, DISTANT_FUTURE))
+        return records
+
+    # ---------------------------------------------------------- Hub update
+    def update_store_hours(self, raw, last_settings_updated: datetime | None,
+                           now: datetime) -> bool:
+        """Équivalent de -[MSDStoreHoursManager updateStoreHours:lastSettingsUpdatedDate:]"""
+        if last_settings_updated is None or last_settings_updated == DISTANT_PAST:
+            self._fallback_to_defaults(now)
+            return False
+
+        expiration = end_of_day(last_settings_updated) + timedelta(days=7)
+        if expiration <= now:
+            self._fallback_to_defaults(now)
+            return False
+
+        records = self.parse_raw_store_hours(raw)
+        if records is None:
+            self._fallback_to_defaults(now)
+            return False
+
+        self.records = records
+        self.use_default = False
+        self.expiration_date = expiration
+        # Dans demod, l'évaluation est ensuite relancée par le chemin refresh.
+        self.evaluate(now)
+        return True
+
+    def apply_hub_settings(self, settings: dict | None, now: datetime) -> bool:
+        """Équivalent simplifié de saveHubSuppliedSettings: + refresh.
+
+        Le vrai demod exige entre autres un SettingsID et un canal authentifié ;
+        ici on ne garde que la validation minimale pour l'exemple.
+        """
+        if not isinstance(settings, dict) or "SettingsID" not in settings:
+            return False
+        return self.update_store_hours(settings.get("StoreHours"), now, now)
+
+    def check_expiration(self, now: datetime) -> bool:
+        """Équivalent du timer d'expiration des réglages Hub."""
+        if self.expiration_date is None or now < self.expiration_date:
+            return False
+        self.records = None
+        self.use_default = True
+        self.expiration_date = None
+        self.evaluate(now)  # l'observateur Expired réarme ensuite le timer
+        return True
+
+    def _fallback_to_defaults(self, now: datetime) -> None:
+        self.records = None
+        self.use_default = True
+        self.expiration_date = None
+        self.populate_default(now)
+
+    # ------------------------------------------------------------ evaluation
+    def evaluate(self, now: datetime) -> bool:
+        """Retourne True si l'état ouvert/fermé ou les prochaines dates changent."""
+        before = (self.is_open_now, self.next_open, self.next_closed, self.next_revert)
+
+        if self.use_default:
+            self.populate_default(now)
+        else:
+            self.populate_from_hub(now)
+
+        after = (self.is_open_now, self.next_open, self.next_closed, self.next_revert)
+        return before != after
+
+    def populate_default(self, now: datetime) -> None:
+        """Horaires codés en dur : revert 08:00, ouverture 08:30, fermeture 23:00."""
+        start = datetime.combine(now.date(), time.min)
+        revert_today = start + timedelta(hours=8)
+        open_today = start + timedelta(hours=8, minutes=30)
+        close_today = start + timedelta(hours=23)
+
+        if now < revert_today:
+            self.is_open_now = False
+            self.next_open = open_today
+            self.next_closed = close_today
+            self.next_revert = revert_today
+            self.last_closed = close_today - timedelta(days=1)
+        elif now < open_today:
+            self.is_open_now = False
+            self.next_open = open_today
+            self.next_closed = close_today
+            self.next_revert = revert_today + timedelta(days=1)
+            self.last_closed = close_today - timedelta(days=1)
+        elif now < close_today:
+            self.is_open_now = True
+            self.next_open = open_today + timedelta(days=1)
+            self.next_closed = close_today
+            self.next_revert = revert_today + timedelta(days=1)
+            self.last_closed = close_today - timedelta(days=1)
+        else:
+            self.is_open_now = False
+            self.next_open = open_today + timedelta(days=1)
+            self.next_closed = close_today + timedelta(days=1)
+            self.next_revert = revert_today + timedelta(days=1)
+            self.last_closed = close_today
+
+    def populate_from_hub(self, now: datetime) -> None:
+        """Choisit l'enregistrement Hub applicable, comme populateStoreHourFromHub..."""
+        assert self.records is not None
+
+        for i, record in enumerate(self.records):
+            if now <= record.closed:
+                self.is_open_now = True
+                self.next_closed = record.closed
+                self.next_revert = record.revert
+                self.next_open = record.open
+                self.last_closed = None if i == 0 else self.records[i - 1].closed
+                return
+
+            if now < record.open:
+                nxt = self.records[i + 1]  # sûr : sentinelle en fin de liste
+                self.is_open_now = False
+                self.next_open = record.open
+                self.next_closed = nxt.closed
+                self.last_closed = record.closed
+                self.next_revert = record.revert if record.revert > now else nxt.revert
+                return
+
+    # ---------------------------------------------------------------- timer
+    def schedule_snapshot_revert(self, allow_timer: bool) -> datetime | None:
+        """Équivalent de setupSnapshotRevertTimer.
+
+        Dans demod, un NSTimer non répétitif est armé à nextContentRevertDate.
+        Ici on retourne simplement la date qui serait programmée.
+        """
+        if not allow_timer:
+            return None
+        if self.next_revert is None or self.next_revert == DISTANT_FUTURE:
+            return None
+        return self.next_revert
+
+
+def demo() -> None:
+    manager = StoreHoursManager()
+
+    # 1) Aucun réglage Hub : horaires par défaut.
+    now = datetime(2026, 12, 13, 7, 0, 0)
+    manager.update_store_hours(None, None, now)
+    print("1) défaut, 07:00 ->", manager.next_revert, "| ouvert:", manager.is_open_now)
+
+    # 2) Réglages Hub valides : revert Hub à 09:15 au lieu de 08:00.
+    hub_settings = {
+        "SettingsID": "demo-settings-1",
+        "StoreHours": [
+            # [closed, revert, open]
+            ["2026-12-13T23:00:00", "2026-12-14T09:15:00", "2026-12-14T09:45:00"],
+            ["2026-12-14T23:00:00", "2026-12-15T09:15:00", "2026-12-15T09:45:00"],
+        ],
+    }
+    manager.apply_hub_settings(hub_settings, now)
+    print("2) hub valide   ->", manager.next_revert, "| ouvert:", manager.is_open_now)
+
+    # 3) Données Hub malformées : fallback immédiat sur les défauts.
+    manager.apply_hub_settings(
+        {"SettingsID": "demo-settings-2", "StoreHours": [["pas-une-date"]]}, now
+    )
+    print("3) hub invalide ->", manager.next_revert, "| défaut:", manager.use_default)
+
+    # 4) Réglages Hub expirés : même fallback, via le timer d'expiration.
+    manager.apply_hub_settings(hub_settings, datetime(2026, 12, 5, 10, 0, 0))
+    expired = manager.check_expiration(datetime(2026, 12, 13, 7, 0, 0))
+    print("4) expiration   ->", expired, manager.next_revert, "| défaut:", manager.use_default)
+
+    # 5) Enregistrements Hub épuisés : date sentinelle, donc pas de timer.
+    old_hub = {
+        "SettingsID": "demo-settings-3",
+        "StoreHours": [
+            ["2026-12-10T23:00:00", "2026-12-11T09:15:00", "2026-12-11T09:45:00"],
+        ],
+    }
+    # lastSettingsUpdated "now" pour rester dans la fenêtre de validité d'une semaine,
+    # mais toutes les dates des enregistrements sont déjà passées à 07:00 le 13.
+    manager.apply_hub_settings(old_hub, now)
+    scheduled = manager.schedule_snapshot_revert(allow_timer=True)
+    print("5) hub épuisé   -> next_revert:", manager.next_revert, "| timer:", scheduled)
+
+
+if __name__ == "__main__":
+    demo()
+'''
