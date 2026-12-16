@@ -1,3 +1,8 @@
+chmod +x msd_securityagent_test.sh
+./msd_securityagent_test.sh --preflight-only     # d'abord : état du Mac
+./msd_securityagent_test.sh                      # matrice complète sûre (~3-5 min)
+./msd_securityagent_test.sh --allow-mutating     # ajoute SetupUserVolume / UserHomeSnapshotRevert
+
 il
 python3 - <<'EOF'
 import plistlib, glob, os, collections
