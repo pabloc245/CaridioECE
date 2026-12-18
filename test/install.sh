@@ -81,11 +81,12 @@ mkdir -p "$BASE" "$AGENTS"
 log "Écriture de fetch_hours.py"
 cat > "$BASE/fetch_hours.py" <<'PYEOF'
 #!/usr/bin/env python3
-"""fetch_hours.py — Récupère StoreHours, écrit state.json + plist revert."""
+"""fetch_hours.py — Récupère StoreHours (Hub → plist → défauts)."""
 from __future__ import annotations
 
 import json
 import os
+import plistlib
 import sys
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -94,7 +95,17 @@ from urllib.request import Request, urlopen
 
 BASE = Path.home() / "Library/Application Support/MSDHours"
 STATE = BASE / "state.json"
-HUB_URL_FILE = BASE / "hub_url.txt"          # optionnel : URL du Hub
+HUB_URL_FILE = BASE / "hub_url.txt"
+FETCH_LOG = BASE / "fetch.log"
+
+# Chemins candidats du MSDPreferencesFile (rapport §11 : non confirmé)
+PREF_CANDIDATES = [
+    Path("/private/var/mnt/com.apple.mobilestoredemo.storage/"
+         "com.apple.mobilestoredemo.blob/com.apple.MobileStoreDemo.plist"),
+    Path("/Library/Preferences/com.apple.MobileStoreDemo.plist"),
+    Path("/Library/Preferences/com.apple.MobileStoreDemoStoreHours.plist"),
+]
+
 DEFAULT_REVERT = time(8, 0)
 DEFAULT_OPEN = time(8, 30)
 DEFAULT_CLOSE = time(23, 0)
@@ -102,7 +113,24 @@ VALIDITY_DAYS = 7
 SENTINEL_YEAR = 9000
 
 
+def log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    try:
+        FETCH_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with FETCH_LOG.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
 def _parse_dt(v):
+    # Support datetime natif (plistlib renvoie des datetime pour <date>)
+    if isinstance(v, datetime):
+        if v.tzinfo is None:
+            return v.replace(tzinfo=timezone.utc)
+        return v.astimezone(timezone.utc)
     if not isinstance(v, str):
         return None
     s = v.strip()
@@ -132,16 +160,20 @@ def default_hours():
             "source": "default"}
 
 
-def parse_hub(payload, now=None):
+def parse_hub(payload, now=None, source_label="hub"):
     now = now or datetime.now(timezone.utc)
     lsu = _parse_dt(payload.get("lastSettingsUpdated"))
     if lsu is None or _sentinel(lsu):
+        log(f"  {source_label}: lastSettingsUpdated manquant/invalide → repli")
         return None
     eod = lsu.replace(hour=23, minute=59, second=59, microsecond=0)
-    if now > eod + timedelta(days=VALIDITY_DAYS):
+    expiry = eod + timedelta(days=VALIDITY_DAYS)
+    if now > expiry:
+        log(f"  {source_label}: expiré ({expiry.isoformat()}) → repli")
         return None
     raw = payload.get("storeHours", payload.get("StoreHours"))
     if not isinstance(raw, list) or not raw:
+        log(f"  {source_label}: storeHours absent/vide → repli")
         return None
     today = now.date()
     first_valid = None
@@ -157,40 +189,80 @@ def parse_hub(payload, now=None):
         if first_valid is None:
             first_valid = t
         if open_.date() == today:
+            log(f"  {source_label}: triplet du jour ({open_.date()})")
             return {"revert": revert.strftime("%H:%M"),
                     "open": open_.strftime("%H:%M"),
                     "close": closed.strftime("%H:%M"),
-                    "source": "hub"}
+                    "source": source_label}
     if first_valid:
         closed, revert, open_ = first_valid
+        log(f"  {source_label}: pas de triplet du jour → 1er valide")
         return {"revert": revert.strftime("%H:%M"),
                 "open": open_.strftime("%H:%M"),
                 "close": closed.strftime("%H:%M"),
-                "source": "hub"}
+                "source": source_label}
+    log(f"  {source_label}: aucun triplet valide → repli")
     return None
 
 
-def fetch_json(url, timeout=10.0):
+def fetch_hub(url, timeout=10.0):
     req = Request(url, headers={"Accept": "application/json",
                                 "User-Agent": "MSDHours/1.0"})
     with urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
+def read_plist_prefs():
+    for p in PREF_CANDIDATES:
+        if not p.exists():
+            continue
+        try:
+            with p.open("rb") as f:
+                data = plistlib.load(f)
+            if isinstance(data, dict):
+                log(f"  plist: lu {p}")
+                return data
+        except Exception as exc:
+            log(f"  plist: erreur lecture {p}: {exc}")
+    log("  plist: aucun MSDPreferencesFile trouvé")
+    return None
+
+
 def get_hours():
-    url = None
+    log("── fetch_hours start ──")
+
+    # [1/3] Hub
+    url = ""
     if HUB_URL_FILE.exists():
-        u = HUB_URL_FILE.read_text(encoding="utf-8").strip()
-        if u:
-            url = u
-    if not url:
-        return default_hours()
-    try:
-        payload = fetch_json(url)
-    except (URLError, HTTPError, TimeoutError, json.JSONDecodeError) as exc:
-        print(f"[warn] Hub injoignable: {exc}", file=sys.stderr)
-        return default_hours()
-    return parse_hub(payload) or default_hours()
+        url = HUB_URL_FILE.read_text(encoding="utf-8").strip()
+
+    if url:
+        log(f"  [1/3] Hub → GET {url}")
+        t0 = datetime.now(timezone.utc)
+        try:
+            payload = fetch_hub(url)
+            elapsed = (datetime.now(timezone.utc) - t0).total_seconds()
+            log(f"  Hub: réponse OK ({elapsed:.2f}s, "
+                f"{len(json.dumps(payload))} octets)")
+            hours = parse_hub(payload, source_label="hub")
+            if hours:
+                return hours
+        except (URLError, HTTPError, TimeoutError, json.JSONDecodeError) as exc:
+            log(f"  Hub: échec ({exc})")
+    else:
+        log("  [1/3] Hub → pas d'URL (hub_url.txt absent)")
+
+    # [2/3] plist local
+    log("  [2/3] plist local → MSDPreferencesFile")
+    prefs = read_plist_prefs()
+    if prefs:
+        hours = parse_hub(prefs, source_label="plist")
+        if hours:
+            return hours
+
+    # [3/3] défauts
+    log("  [3/3] défauts 08:00 / 08:30 / 23:00")
+    return default_hours()
 
 
 def write_state(hours):
@@ -201,10 +273,27 @@ def write_state(hours):
     os.replace(tmp, STATE)
 
 
+def print_final_summary(hours):
+    """Résumé final : source utilisée + horaires en vigueur."""
+    src = hours.get("source", "?")
+    print()
+    print("=" * 52)
+    print("  RÉSULTAT FINAL")
+    print("=" * 52)
+    print(f"  source utilisée : {src}")
+    print(f"  revert          : {hours['revert']}")
+    print(f"  open            : {hours['open']}")
+    print(f"  close           : {hours['close']}")
+    print(f"  updated_at      : {hours.get('updated_at', 'n/a')}")
+    print("=" * 52)
+    print()
+
+
 def main():
     hours = get_hours()
     write_state(hours)
-    print(json.dumps(hours))
+    print_final_summary(hours)
+    print(json.dumps(hours))   # JSON brut final (parse par launchd/scripts)
     return 0
 
 
