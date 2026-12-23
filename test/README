@@ -1,3 +1,20 @@
+# MSDHours — test du revert avant l'heure de revert
+
+`install.sh` installe deux LaunchAgents utilisateur : `update_agents.sh` lit toutes les 5 min `StoreHours` et `LastSettingsUpdatedTime` dans le plist root-only de `demod` (via le helper XPC `GetAdminCredentials` puis escalade `sudo`/`osascript`, avec repli Hub/défauts), et `revert_trigger.sh` redémarre la machine à `revert - 1 min` (attente 30 s puis AppleEvent restart via System Events).
+
+```bash
+./install.sh --no-load    # installe et lit les heures sans charger les agents
+./install.sh              # charge les agents (redémarrage quotidien armé)
+./install.sh --uninstall  # retire les agents, les scripts et les logs
+```
+
+Options : `--no-escalation` (pas de lecture root), `-h`. Prérequis : macOS, `python3`, `osascript`, et les Command Line Tools pour compiler le helper.
+
+Sur le Mac démo, lancer d'abord `./install.sh --no-load` et vérifier dans `fetch.log` que `source` vaut `plist` (sinon ne pas charger : repli sur les horaires par défaut à 07:59).
+
+Logs : `~/Library/Application Support/MSDHours/{fetch,updater,revert}.log`, `state.json`, et `log show --predicate 'process == "demod"'` pour le côté `demod`. Penser à `--uninstall` après le test : le trigger redémarre la machine chaque jour tant qu'il est chargé.
+
+
 chmod +x msd_securityagent_test.sh
 ./msd_securityagent_test.sh --preflight-only     # d'abord : état du Mac
 ./msd_securityagent_test.sh                      # matrice complète sûre (~3-5 min)
